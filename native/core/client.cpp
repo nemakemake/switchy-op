@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 namespace sw {
@@ -27,29 +28,51 @@ void Client::log(const std::string& text) const {
     if (events_.on_log) events_.on_log(text);
 }
 
-bool Client::connect(std::string& error) {
+bool Client::connect(std::string& error, const net::Cancel& cancel) {
     close();
-    tcp_ = net::connect_tcp(config_.host, config_.port);
+    bool aborted = false;
+    auto cancelled = [&] {
+        if (!aborted && cancel && cancel()) {
+            aborted = true;
+            error = "connection cancelled";
+            close();
+        }
+        return aborted;
+    };
+    tcp_ = net::connect_tcp(config_.host, config_.port, cancelled);
+    if (aborted) return false;
     if (tcp_ == net::kBad) {
         error = "cannot reach " + config_.host + ":" + std::to_string(config_.port);
         return false;
     }
     session_ = random_hex(8);
     std::string hello = hello_line(config_.key, config_.name, session_, random_hex(8));
-    if (net::send_some(tcp_, hello.data(), hello.size()) != long(hello.size())) {
-        error = "could not send the hello message";
-        close();
-        return false;
-    }
-
-    net::set_nonblocking(tcp_);
     double deadline = now() + kHandshakeTimeoutS;
+    std::size_t offset = 0;
+    while (offset < hello.size()) {
+        if (cancelled()) return false;
+        long sent = net::send_some(tcp_, hello.data() + offset, hello.size() - offset);
+        if (sent > 0) offset += std::size_t(sent);
+        else if (sent < 0 && net::would_block() && now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        else {
+            error = "could not send the hello message";
+            close();
+            return false;
+        }
+    }
     std::string line;
     while (true) {
+        if (cancelled()) return false;
         char buffer[4096];
         long got = net::recv_some(tcp_, buffer, sizeof buffer);
         if (got > 0) {
             rx_.append(buffer, std::size_t(got));
+            if (rx_.size() > 65536) {
+                error = "oversized welcome";
+                close();
+                return false;
+            }
             std::size_t end = rx_.find('\n');
             if (end != std::string::npos) {
                 line = rx_.substr(0, end);
@@ -84,15 +107,22 @@ bool Client::connect(std::string& error) {
     if (const Json* snapshot = answer->find("s")) state_ = *snapshot;
     state_version_ = answer->number_or("v", 0);
 
-    udp_ = net::connect_udp(config_.host, std::uint16_t(answer->number_or("udp_port", 0)));
-    if (udp_ == net::kBad) {
+    double port = answer->number_or("udp_port", 0);
+    if (!(port >= 1 && port <= 65535 && port == std::floor(port))) {
+        error = "invalid drive port";
+        close();
+        return false;
+    }
+    udp_ = net::connect_udp(config_.host, std::uint16_t(port));
+    if (cancelled()) return false;
+    if (udp_ == net::kBad || !net::set_nonblocking(udp_)) {
         error = "cannot open the drive stream";
         close();
         return false;
     }
-    net::set_nonblocking(udp_);
     connected_ = true;
     next_stream_ = now();
+    next_ping_ = next_stream_ + 0.25;
     log("connected to " + capabilities_.string_or("name", "?"));
     return true;
 }
@@ -105,6 +135,13 @@ void Client::close() {
     rx_.clear();
     tx_.clear();
     pending_.clear();
+    drive(0, 0, false, {});
+    seq_ = 0;
+    paused_ = awaiting_pong_ = needs_neutral_ = udp_silent_ = false;
+    rtt_ms_.reset();
+    udp_gaps_.reset();
+    state_ = capabilities_ = Json::object();
+    state_version_ = -1;
 }
 
 void Client::lost(const std::string& why) {
@@ -174,7 +211,8 @@ void Client::flush_tx() {
 
 void Client::pump_rx() {
     char buffer[4096];
-    while (connected_) {
+    // Bound receive work per frame even if the gateway continuously writes.
+    for (int reads = 0; connected_ && reads < 16; ++reads) {
         long got = net::recv_some(tcp_, buffer, sizeof buffer);
         if (got > 0) {
             rx_.append(buffer, std::size_t(got));
@@ -187,6 +225,10 @@ void Client::pump_rx() {
             lost("receive failed");
             return;
         }
+    }
+    if (rx_.size() > 65536 && rx_.find('\n') > 65536) {
+        lost("oversized message");
+        return;
     }
     std::size_t end;
     while ((end = rx_.find('\n')) != std::string::npos) {
@@ -202,7 +244,15 @@ void Client::dispatch(const Json& message) {
     std::string status = message.string_or("status", "");
     std::string reason = message.string_or("reason", "");
 
-    if (kind == "state") {
+    if (kind == "pong") {
+        if (!awaiting_pong_ || message.number_or("n", -1) != ping_id_) return;
+        awaiting_pong_ = false;
+        rtt_ms_ = (now() - ping_sent_) * 1000;
+        double gaps = message.number_or("udp_gaps", -1);
+        if (gaps >= 0) udp_gaps_ = gaps;
+        needs_neutral_ = message.bool_or("needs_neutral", false);
+        udp_silent_ = !message.bool_or("udp_live", true);
+    } else if (kind == "state") {
         double version = message.number_or("v", -1);
         if (version > state_version_) {
             state_version_ = version;
@@ -256,10 +306,32 @@ void Client::send_stream() {
     net::send_some(udp_, data.data(), data.size());
 }
 
+void Client::stop_now() {
+    drive(0, 0, false, {});
+    if (!connected_) return;
+    next_stream_ = now();
+    send_stream();
+}
+
 void Client::update() {
     if (!connected_) return;
     pump_rx();
     if (!connected_) return;
+    double t = now();
+    if (awaiting_pong_ && t - ping_sent_ >= 2.0) {
+        stop_now();
+        lost("gateway heartbeat timed out");
+        return;
+    }
+    if (!awaiting_pong_ && t >= next_ping_) {
+        Json ping = Json::object();
+        ping["t"] = Json::of("ping");
+        ping["n"] = Json::of(double(++ping_id_));
+        ping_sent_ = t;
+        awaiting_pong_ = true;
+        next_ping_ = t + 0.5;
+        send_line(ping);
+    }
     flush_tx();
     resend_pending();
     if (connected_) send_stream();

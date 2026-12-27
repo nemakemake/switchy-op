@@ -1,4 +1,5 @@
 #include "net.hpp"
+#include <chrono>
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -56,7 +57,7 @@ bool would_block() {
 
 namespace {
 
-Socket open_to(const std::string& host, std::uint16_t port, int type) {
+Socket open_to(const std::string& host, std::uint16_t port, int type, const Cancel& cancel = {}) {
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = type;
@@ -65,6 +66,7 @@ Socket open_to(const std::string& host, std::uint16_t port, int type) {
         return kBad;
     Socket socket = kBad;
     for (addrinfo* a = found; a; a = a->ai_next) {
+        if (cancel && cancel()) break;
         Socket candidate = ::socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (candidate == kBad) continue;
         if (type == SOCK_STREAM && !set_nonblocking(candidate)) {
@@ -80,20 +82,32 @@ Socket open_to(const std::string& host, std::uint16_t port, int type) {
             bool pending = errno == EINPROGRESS || errno == EWOULDBLOCK;
 #endif
             if (pending) {
-                fd_set writable, failed;
-                FD_ZERO(&writable); FD_ZERO(&failed);
-                FD_SET(candidate, &writable); FD_SET(candidate, &failed);
-                timeval timeout{3, 0};
-                int count = select(static_cast<int>(candidate) + 1, nullptr, &writable, &failed, &timeout);
-                int error = 0;
+                using namespace std::chrono;
+                auto deadline = steady_clock::now() + seconds(3);
+                while (steady_clock::now() < deadline) {
+                    fd_set writable, failed;
+                    FD_ZERO(&writable); FD_ZERO(&failed);
+                    FD_SET(candidate, &writable); FD_SET(candidate, &failed);
+                    timeval timeout{0, 20000};
+                    int count = select(static_cast<int>(candidate) + 1, nullptr,
+                                       &writable, &failed, &timeout);
+                    if (cancel && cancel()) {
+                        close_socket(candidate);
+                        freeaddrinfo(found);
+                        return kBad;
+                    }
+                    if (count == 0) continue;
+                    int error = 0;
 #ifdef _WIN32
-                int length = sizeof error;
+                    int length = sizeof error;
 #else
-                socklen_t length = sizeof error;
+                    socklen_t length = sizeof error;
 #endif
-                connected = count > 0 && FD_ISSET(candidate, &writable) &&
-                    getsockopt(candidate, SOL_SOCKET, SO_ERROR,
-                               reinterpret_cast<char*>(&error), &length) == 0 && error == 0;
+                    connected = count > 0 && FD_ISSET(candidate, &writable) &&
+                        getsockopt(candidate, SOL_SOCKET, SO_ERROR,
+                                   reinterpret_cast<char*>(&error), &length) == 0 && error == 0;
+                    break;
+                }
             }
         }
         if (connected) {
@@ -108,8 +122,8 @@ Socket open_to(const std::string& host, std::uint16_t port, int type) {
 
 }  // namespace
 
-Socket connect_tcp(const std::string& host, std::uint16_t port) {
-    Socket socket = open_to(host, port, SOCK_STREAM);
+Socket connect_tcp(const std::string& host, std::uint16_t port, const Cancel& cancel) {
+    Socket socket = open_to(host, port, SOCK_STREAM, cancel);
 #ifdef TCP_NODELAY
     if (socket != kBad) {
         int on = 1;
@@ -124,8 +138,13 @@ Socket connect_udp(const std::string& host, std::uint16_t port) {
 }
 
 long send_some(Socket socket, const void* data, std::size_t length) {
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
     return static_cast<long>(::send(socket, static_cast<const char*>(data),
-                                    static_cast<int>(length), 0));
+                                    static_cast<int>(length), flags));
 }
 
 long recv_some(Socket socket, void* data, std::size_t length) {

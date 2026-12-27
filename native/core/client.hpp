@@ -38,12 +38,17 @@ public:
     Client& operator=(const Client&) = delete;
 
     // Blocks for up to a few seconds. On failure `error` says why (refused, auth, network).
-    bool connect(std::string& error);
+    bool connect(std::string& error, const net::Cancel& cancel = {});
     void close();
     bool connected() const { return connected_; }
 
     // What the stream sends from now on: vx and wz in -1..1.
     void drive(double vx, double wz, bool deadman, std::vector<std::string> held);
+    void stop_now();
+    std::optional<double> rtt_ms() const { return rtt_ms_; }
+    std::optional<double> udp_gaps() const { return udp_gaps_; }
+    bool needs_neutral() const { return needs_neutral_; }
+    bool udp_silent() const { return udp_silent_; }
     void set_stream_paused(bool paused) { paused_ = paused; }
 
     // Reliable actions; the answer arrives through the events. Returns the action id.
@@ -91,6 +96,10 @@ private:
     std::uint32_t next_id_ = 1;
     std::uint32_t seq_ = 0;
     double next_stream_ = 0;
+    double next_ping_ = 0, ping_sent_ = 0;
+    std::uint32_t ping_id_ = 0;
+    bool awaiting_pong_ = false, needs_neutral_ = false, udp_silent_ = false;
+    std::optional<double> rtt_ms_, udp_gaps_;
     double drive_vx_ = 0, drive_wz_ = 0;
     bool drive_deadman_ = false;
     std::vector<std::string> drive_held_;

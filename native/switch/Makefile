@@ -19,13 +19,13 @@ INCLUDES	:=	include ../core
 
 APP_TITLE	:=	switchy-op
 APP_AUTHOR	:=	nemakemake
-APP_VERSION	:=	0.5.1
+APP_VERSION	:=	0.6.3-test
 ICON            :=      icon.jpg
 
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
 CFLAGS	:=	-g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES)
-CFLAGS	+=	$(INCLUDE) -D__SWITCH__ -DSWITCHY_VIDEO
+CFLAGS	+=	$(INCLUDE) -I$(PORTLIBS)/include/freetype2 -D__SWITCH__ -DSWITCHY_VIDEO
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++20
 

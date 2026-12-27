@@ -1,4 +1,5 @@
 #pragma once
+#include "dashboard.hpp"
 #include "connections.hpp"
 #include "profile_sync.hpp"
 
@@ -8,9 +9,8 @@ constexpr const char* source_path = "sdmc:/switch/switchy-op/profile-source.json
 template<class Screen>
 bool load(Screen& screen, PadState& pad, sw::Profile& profile, const char* destination) {
     sw::ProfileSource source{profile.host, profile.key, 7080};
-    std::ifstream saved(source_path, std::ios::binary);
-    std::stringstream content; content << saved.rdbuf();
-    auto settings = sw::json_parse(content.str());
+    bool missing = false;
+    auto settings = sw::read_settings(source_path, missing);
     if (settings) {
         source.host = settings->string_or("host", source.host);
         double port = settings->number_or("port", 7080);
@@ -27,14 +27,16 @@ bool load(Screen& screen, PadState& pad, sw::Profile& profile, const char* desti
     sw::Json preferences = sw::Json::object();
     preferences["host"] = sw::Json::of(source.host);
     preferences["port"] = sw::Json::of(int(source.port));
-    std::ofstream output(source_path, std::ios::binary | std::ios::trunc);
-    output << sw::json_dump(preferences); output.close();
+    std::string save_error;
+    sw::save_json_file(preferences, source_path, save_error);
 
     std::vector<std::string> names;
     std::string message;
     auto refresh = [&] {
-        screen.show({"Profiles over Wi-Fi", "", "Loading catalog from " + source.host + ":" + port,
-                     "Robot disconnected. Network operations may take a few seconds."});
+        message.clear();
+        names.clear();
+        screen.show({"Wi-Fi profiles", "LOADING CATALOG", {{source.host, port}}, 0, {},
+                     "Network operations may take a few seconds."});
         if (sw::list_profiles(source, names, message) && names.empty())
             message = "No valid profiles. Check the directory on the PC.";
     };
@@ -46,9 +48,10 @@ bool load(Screen& screen, PadState& pad, sw::Profile& profile, const char* desti
     while (appletMainLoop()) {
         padUpdate(&pad);
         u64 held = padGetButtons(&pad), down = padGetButtonsDown(&pad);
-        if (!released) { released = held == 0; down = 0; }
+        down = screen.menu_input(down, released, pending ? nullptr : &selected);
+        if (!released) released = held == 0;
         if (down & (HidNpadButton_B | HidNpadButton_Plus)) {
-            if (pending) { pending.reset(); preview.reset(); released = false; }
+            if (pending) { pending.reset(); preview.reset(); released = false; continue; }
             else return false;
         }
         if (pending && preview) {
@@ -57,37 +60,33 @@ bool load(Screen& screen, PadState& pad, sw::Profile& profile, const char* desti
                 pending.reset(); preview.reset(); released = false;
             }
         } else {
-            if (down & HidNpadButton_X) { refresh(); selected = 0; released = false; }
+            if (down & HidNpadButton_X) { refresh(); selected = 0; released = false; continue; }
             if (!names.empty()) {
                 if (down & (HidNpadButton_Up | HidNpadButton_StickLUp)) selected = (selected + names.size() - 1) % names.size();
                 if (down & (HidNpadButton_Down | HidNpadButton_StickLDown)) selected = (selected + 1) % names.size();
                 if (down & HidNpadButton_A) {
-                    screen.show({"Profiles over Wi-Fi", "", "Downloading " + names[selected] + " ..."});
+                    screen.show({"Wi-Fi profiles", "DOWNLOADING", {{names[selected], source.host}}, 0, {}, ""});
                     pending = sw::download_profile(source, names[selected], message);
                     if (pending) preview = sw::profile_from_json(*pending, message);
                     released = false;
                 }
             }
         }
-        std::vector<std::string> lines = {"switchy-op | Profiles over Wi-Fi", "",
-            source.host + ":" + port, ""};
         if (pending && preview) {
-            lines.push_back("Apply " + names[selected] + "?");
-            lines.push_back("Forward axis: " + preview->forward.axis);
-            lines.push_back("Turn axis: " + preview->turn.axis);
-            lines.push_back("Deadman: " + (preview->deadman.empty() ? std::string("NONE") : preview->deadman));
-            lines.push_back("Actions: " + std::to_string(preview->actions.size()));
-            lines.push_back("Current profile will be backed up as profile.json.bak.");
-            lines.push_back("Connection entries will be kept. Robot stays disconnected.");
-            lines.push_back("A: save and apply    B: cancel");
+            screen.show({"Apply profile?", "CONTROL PREVIEW",
+                {{names[selected], source.host}, {"Forward axis", preview->forward.axis},
+                 {"Turn axis", preview->turn.axis},
+                 {"Deadman", preview->deadman.empty() ? "NONE" : preview->deadman},
+                 {"Actions", std::to_string(preview->actions.size())}}, 0,
+                {{"A", "Save and apply"}, {"B", "Cancel"}},
+                "Backup: profile.json.bak. Saved gateway addresses will be kept."});
         } else {
-            lines.push_back("D-pad: select    A: download    X: refresh    B: back");
-            std::size_t first = selected > 15 ? selected - 15 : 0;
-            for (std::size_t i = first; i < names.size() && i < first + 24; ++i)
-                lines.push_back(std::string(i == selected ? "> " : "  ") + names[i]);
+            std::vector<ui::Item> rows;
+            for (auto& name : names) rows.push_back({name, ""});
+            screen.show({"Wi-Fi profiles", source.host + ":" + port, rows, selected,
+                         {{"A", "Download"}, {"X", "Refresh"}, {"B", "Back"}},
+                         message.empty() ? "D-pad or left stick to select a profile." : message});
         }
-        lines.push_back(""); lines.push_back(message);
-        screen.show(lines);
     }
     return false;
 }

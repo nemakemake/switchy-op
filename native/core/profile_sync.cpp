@@ -9,6 +9,9 @@
 #include <sstream>
 #include <thread>
 #include <sys/stat.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -92,8 +95,9 @@ std::optional<Json> request(const ProfileSource& source, const std::string& op,
     return answer;
 }
 bool rename_file(const std::string& from, const std::string& to) {
-#ifdef SWITCHY_RENAME_NO_REPLACE
-    // Reproduce Horizon's no-overwrite rename semantics in the PC integration tests.
+#if defined(__SWITCH__) || defined(SWITCHY_RENAME_NO_REPLACE)
+    // Avoid trying to rename over an existing file on Horizon. The underlying
+    // service may report a generic I/O error instead of EEXIST.
     struct stat existing{};
     if (stat(to.c_str(), &existing) == 0) { errno = EEXIST; return false; }
 #endif
@@ -114,12 +118,15 @@ bool replace_file(const std::string& from, const std::string& to) {
         (!S_ISREG(existing.st_mode) || std::remove(rollback.c_str()) != 0)) return false;
     if (!rename_file(to, rollback)) return false;
     if (rename_file(from, to)) { std::remove(rollback.c_str()); return true; }
+    int failure = errno;
     rename_file(rollback, to);
+    errno = failure;
     return false;
 #endif
 }
 bool write_file(const std::string& path, const std::string& text) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file) return false;
     file << text;
     file.close();
     return bool(file);
@@ -132,11 +139,34 @@ void recover_profile(const std::string& path) {
         rename_file(path + ".rollback", path);
 }
 
+std::optional<Json> read_settings(const std::string& path, bool& missing) {
+    recover_profile(path);
+    // Keep the handle local: a live reader prevents replacement on SD.
+    std::ifstream input(path, std::ios::binary);
+    missing = !input && errno == ENOENT;
+    if (!input) return {};
+    std::stringstream text;
+    text << input.rdbuf();
+    if (input.bad()) return {};
+    return json_parse(text.str());
+}
+
 bool save_json_file(const Json& json, const std::string& path, std::string& error) {
     recover_profile(path);
-    if (!write_file(path + ".tmp", json_dump(json) + "\n") ||
-        !replace_file(path + ".tmp", path)) {
-        error = "Cannot save settings. Check SD card.";
+    const auto temp = path + ".tmp";
+    const auto text = json_dump(json) + "\n";
+    errno = 0;
+    bool wrote = write_file(temp, text);
+    if (!wrote || !replace_file(temp, path)) {
+        const int code = errno;
+        char detail[64];
+#ifdef __SWITCH__
+        std::snprintf(detail, sizeof detail, "errno %d, FS 0x%08X", code, fsdevGetLastResult());
+#else
+        std::snprintf(detail, sizeof detail, "errno %d", code);
+#endif
+        error = path.substr(path.find_last_of('/') + 1) +
+                (wrote ? ": replace failed (" : ": write failed (") + detail + ")";
         return false;
     }
     error.clear();

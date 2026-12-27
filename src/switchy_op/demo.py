@@ -138,6 +138,11 @@ async def run_demo(
             outcome["status"] == "canceled",
         )
         client.stream_paused = False
+        await asyncio.sleep(0.3)
+        check("held drive stays blocked after reconnect", robot.state()["speed"] == 0.0)
+        client.drive(0.0, 0.0, False)
+        await asyncio.sleep(0.2)
+        client.drive(1.0, 0.0, True)
         await asyncio.sleep(0.5)
         check("driving resumes after the link returns", robot.state()["speed"] > 0.0)
         client.drive(0.0, 0.0, False)
