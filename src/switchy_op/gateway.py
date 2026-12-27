@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import hmac
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -83,6 +84,8 @@ class _Session:
     writer: asyncio.StreamWriter
     last_stream: float
     last_seq: int = -1
+    gaps: int = 0
+    needs_neutral: bool = False
     link_ok: bool = True
     cmd: tuple[float, float, bool, frozenset[str]] = (0.0, 0.0, False, frozenset())
     highest_id: int = -1
@@ -102,6 +105,9 @@ class _StreamProtocol(asyncio.DatagramProtocol):
         self._gateway = gateway
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
+        if data.startswith(b"switchy-op/discover/"):
+            self._gateway.discover(data, addr)
+            return
         self._gateway.handle_datagram(data)
 
 
@@ -131,6 +137,7 @@ class Gateway:
         self._state_v = 0
         self._last_state: dict[str, Any] | None = None
         self._next_state_at = 0.0
+        self._next_advertisement = 0.0
         self._server: asyncio.Server | None = None
         self._udp: asyncio.DatagramTransport | None = None
         self._ticker: asyncio.Task[None] | None = None
@@ -169,6 +176,24 @@ class Gateway:
         if self._udp is not None:
             self._udp.close()
         self._backend.stop()
+
+    def discover(self, data: bytes, addr: tuple[str, int]) -> None:
+        match = re.fullmatch(rb"switchy-op/discover/1 ([a-f0-9]{16})", data)
+        now = self._clock()
+        if not match or self._udp is None or now < self._next_advertisement:
+            return
+        self._next_advertisement = now + 0.1
+        self._udp.sendto(
+            encode(
+                {
+                    "t": "switchy-op/1",
+                    "nonce": match[1].decode("ascii"),
+                    "name": self._config.name.encode()[:120].decode(errors="ignore"),
+                    "port": self.tcp_port,
+                }
+            ),
+            addr,
+        )
 
     def handle_datagram(self, data: bytes) -> None:
         packet = decode_stream(self._key, data)
@@ -258,7 +283,16 @@ class Gateway:
         elif kind == "cancel":
             self._cancel(session, message)
         elif kind == "ping":
-            self._send(session, {"t": "pong", "n": message.get("n")})
+            self._send(
+                session,
+                {
+                    "t": "pong",
+                    "n": message.get("n"),
+                    "udp_gaps": session.gaps,
+                    "udp_live": session.link_ok and session.last_seq >= 0,
+                    "needs_neutral": session.needs_neutral,
+                },
+            )
         else:
             raise ProtocolError(f"unknown message type: {kind}")
 
@@ -372,15 +406,26 @@ class Gateway:
         session = self._session
         if session is None or packet.session != session.id or packet.seq <= session.last_seq:
             return
+        now = self._clock()
+        if now - session.last_stream > self._config.link_timeout_ms / 1000:
+            self._link_lost(session, "stream timeout")
+        if session.last_seq >= 0:
+            session.gaps += packet.seq - session.last_seq - 1
         session.last_seq = packet.seq
-        session.last_stream = self._clock()
+        session.last_stream = now
         held = frozenset(
             name
             for name in packet.held
             if (spec := self._config.actions.get(name)) is not None and spec.kind == "hold"
         )
         vx, wz = (max(-1.0, min(1.0, value)) for value in (packet.vx, packet.wz))
-        session.cmd = (vx, wz, packet.deadman, held)
+        # A returning stream must first show neutral axes and released hold actions.
+        # Profiles without a deadman also have to pass through neutral.
+        if session.needs_neutral:
+            session.needs_neutral = bool(vx or wz or held)
+            session.cmd = (0.0, 0.0, False, frozenset())
+        else:
+            session.cmd = (vx, wz, packet.deadman, held)
         if not session.link_ok:
             session.link_ok = True
             self._log("link recovered")
@@ -432,6 +477,7 @@ class Gateway:
         if not session.link_ok:
             return
         session.link_ok = False
+        session.needs_neutral = True
         self._log(f"link lost ({reason}): stopping")
         for name, task in list(session.longs.values()):
             if self._config.actions[name].link_loss == "cancel":

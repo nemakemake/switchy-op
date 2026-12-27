@@ -32,10 +32,13 @@ def main() -> None:
         archive.write(root / "profiles/gamepad.json", "switch/switchy-op/profile.json")
         archive.write(root / "profiles/video.json", "switch/switchy-op/video.json")
         for name in (
+            "docs/switch-ui.md",
+            "docs/protocol.md",
             "docs/quick-start.md",
             "docs/profile-sync.md",
             "docs/video.md",
             "guides/switch-install.md",
+            "guides/gazebo-quickstart.md",
         ):
             archive.write(root / name, name)
         archive.writestr(
@@ -43,7 +46,11 @@ def main() -> None:
             f"""switchy-op {version} - Nintendo Switch homebrew
 
 UPDATE: replace only switch/switchy-op/switchy-op.nro on your SD card.
-Keep your profile.json, video.json, connections.json and last-session.json.
+Keep your profile.json, video.json, ui.json, connections.json and last-session.json.
+First install: copy the switch directory to the SD root. Launch via hbmenu.
+In Connections press ZR for Tools, ZL for Settings. Start with Controller test.
+For discovery use the updated gateway on a trusted LAN with --host 0.0.0.0
+and your own --key. Press A to save the selected gateway, then A to connect.
 
 Quick start: connect once; next launch A resumes the last successful profile/address,
 B opens the manager. Release buttons after connecting, then press deadman to drive.
@@ -53,9 +60,9 @@ Wi-Fi profiles: on PC run from the updated project checkout:
 On Switch press L in Connections. Enter PC IP, port 7080 and the same key.
 
 Video is enabled and required for driving by default. For camera-free control
-put {{"enabled": false}} in switch/switchy-op/video.json.
+use Tools > Video & link. Test only with the simulator first.
 
-See docs/quick-start.md, docs/profile-sync.md and docs/video.md (Russian).
+See docs/switch-ui.md and guides/switch-install.md (Russian).
 Use hbmenu title override for full memory. Build and PC tests are verified;
 video, touchscreen and SD behavior still require testing on a real console.
 """,

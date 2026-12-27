@@ -31,6 +31,9 @@ SWITCHY_PROFILE_CHECK=build/profile_sync_fat_check uv run python native/check_pr
 g++ -std=c++20 -O1 -Wall -Wextra -Wpedantic \
     native/core/*.cpp native/pc/main.cpp $libs -o build/pc_check
 
+g++ -std=c++20 -O1 -Wall -Wextra -Wpedantic native/core/*.cpp native/pc/link_selftest.cpp $libs -o build/link_selftest
+uv run python native/check_link.py
+
 # The C++ HMAC must match Python's byte for byte, including at SHA-256 block boundaries.
 g++ -std=c++20 -O1 -Wall -Wextra native/core/sha256.cpp native/pc/selftest.cpp -o build/selftest
 uv run python - > build/hmac_expected.txt <<'PY'

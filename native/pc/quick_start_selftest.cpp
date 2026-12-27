@@ -1,4 +1,6 @@
 #include "../core/quick_start.hpp"
+#include "../core/profile_sync.hpp"
+#include <filesystem>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -15,6 +17,28 @@ int main() {
     auto json = sw::json_parse(content.str());
     if (!json) return 2;
     std::string error;
+    namespace fs = std::filesystem;
+    const auto settings = std::string("build/connections-test.json");
+    std::remove(settings.c_str());
+    bool missing = false;
+    check(!sw::read_settings(settings, missing) && missing, "detect missing connection list");
+    auto data = sw::Json::object();
+    data["selected"] = sw::Json::of(0);
+    check(sw::save_json_file(data, settings, error), "create connection list");
+    auto original = sw::read_settings(settings, missing);
+    data["selected"] = sw::Json::of(1);
+    check(original && !missing && sw::save_json_file(data, settings, error),
+          "replace connection list with parsed original still in use");
+    auto edited = sw::read_settings(settings, missing);
+    check(edited && edited->number_or("selected", -1) == 1, "read edited connection list");
+    if (fs::create_directory(settings + ".tmp")) {
+        check(!sw::save_json_file(*json, settings, error) &&
+              error.find("connections-test.json: write failed") != std::string::npos,
+              "write failure identifies file and stage");
+        fs::remove(settings + ".tmp");
+        edited = sw::read_settings(settings, missing);
+        check(edited && edited->number_or("selected", -1) == 1, "failed write keeps connection list");
+    } else check(false, "create write obstruction");
     sw::LastEndpoint endpoint{"Lab robot", "192.168.1.42", "secret-key", 7010};
     check(sw::remember_session(path, endpoint, *json, error), "save successful session");
     auto last = sw::load_last_session(path);

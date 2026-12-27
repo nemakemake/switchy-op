@@ -10,6 +10,7 @@
 #include <switch.h>
 
 #include <chrono>
+#include <sys/stat.h>
 #include <cstdarg>
 #include <cstdio>
 #include <deque>
@@ -22,14 +23,30 @@
 
 #include "bindings.hpp"
 #include "client.hpp"
+#include "control_gate.hpp"
 #include "json.hpp"
 #include "connections.hpp"
 #include "video_screen.hpp"
 #include "profile_menu.hpp"
+#include "operator_menu.hpp"
 #include "quick_start_menu.hpp"
-#include "tui_brand.hpp"
+
+
+// libnx defaults to returning NROs to their loader. Our dedicated HOME title
+// instead needs the normal application exit handshake with the applet manager.
+extern "C" u32 __nx_applet_exit_mode;
 
 namespace {
+
+constexpr u64 kForwarderId = 0x0100f5370a001000ULL; // tools/prepare_forwarder.py
+
+void configure_exit() {
+    u64 program = 0;
+    if (R_SUCCEEDED(svcGetInfo(&program, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) &&
+        program == kForwarderId) {
+        __nx_applet_exit_mode = 1;
+    }
+}
 
 constexpr const char* kProfilePath = "sdmc:/switch/switchy-op/profile.json";
 constexpr double kReconnectEveryS = 3.0;
@@ -61,21 +78,6 @@ std::string read_file(const char* path) {
     return buffer.str();
 }
 
-// A fixed block of text lines; each line is padded so old text never lingers on screen.
-class Screen {
-public:
-    void show(const std::vector<std::string>& lines) {
-        const auto& header = tui::banner();
-        for (std::size_t row = 0; row < 44; ++row) {
-            const char* text = row < header.size() ? header[row].c_str()
-                : row - header.size() < lines.size() ? lines[row - header.size()].c_str() : "";
-            std::printf("\x1b[%zu;1H\x1b[%sm%-79.79s\x1b[0m", row + 1,
-                        row < 6 ? "36;1" : "37", text);
-        }
-        consoleUpdate(nullptr);
-    }
-};
-
 sw::InputState read_input(PadState& pad) {
     sw::InputState input;
     u64 held = padGetButtons(&pad);
@@ -104,12 +106,26 @@ std::string fmt(const char* format, ...) {
 }  // namespace
 
 int main(int, char**) {
-    consoleInit(nullptr);
+    configure_exit();
+    mkdir("sdmc:/switch", 0777);
+    mkdir("sdmc:/switch/switchy-op", 0777);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
-    Screen screen;
-    screen.show({"Starting controller and network ..."});
+    Screen screen(pad);
+    if (!screen.ready()) {
+        consoleInit(nullptr);
+        std::printf("Cannot initialize graphics or system font. Press + to exit.");
+        while (appletMainLoop()) {
+            padUpdate(&pad);
+            if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+            consoleUpdate(nullptr);
+        }
+        consoleExit(nullptr);
+        return 1;
+    }
+    if (!screen.startup()) return 0;
+    screen.show({"Startup", "INITIALIZING", {{"Controller and network", "Please wait"}}, 0, {}, ""});
     bool sockets_ready = R_SUCCEEDED(socketInitializeDefault());
     std::deque<std::string> notices;
     auto note = [&](const std::string& text) {
@@ -127,7 +143,7 @@ int main(int, char**) {
         if (last) {
             auto choice = quick_start::choose(screen, pad, *last);
             if (choice == quick_start::Choice::Exit) {
-                socketExit(); consoleExit(nullptr); return 0;
+                socketExit(); return 0;
             }
             if (choice == quick_start::Choice::Resume) {
                 profile = last->profile;
@@ -139,18 +155,23 @@ int main(int, char**) {
     }
 
     if (!profile || !sockets_ready) {
-        std::vector<std::string> lines = {"switchy-op", ""};
-        if (!sockets_ready) lines.push_back("The network could not be started (is Wi-Fi on?).");
-        if (!profile) {
-            lines.push_back(std::string("Profile problem: ") + (json ? error : "file missing or invalid"));
-            lines.push_back(std::string("Expected: ") + kProfilePath);
-        }
-        lines.push_back("");
-        lines.push_back("Press Y to download a profile from PC over Wi-Fi, + to exit.");
+        ui::Page recovery{"Setup", "STARTUP PROBLEM", {}, 0, {}, kProfilePath, true};
+        if (!sockets_ready) recovery.items.push_back({"Network unavailable", "Check Wi-Fi and restart."});
+        if (!profile) recovery.items.push_back({"Profile problem", json ? error : "File missing or invalid"});
+        if (sockets_ready) recovery.actions.push_back({"Y", "Wi-Fi profiles"});
+        recovery.actions.push_back({"X", "Controller test"});
+        recovery.actions.push_back({"+", "Exit"});
+        bool released = false;
         while (appletMainLoop()) {
             padUpdate(&pad);
-            if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
-            if (sockets_ready && (padGetButtonsDown(&pad) & HidNpadButton_Y)) {
+            u64 down = screen.menu_input(padGetButtonsDown(&pad), released);
+            if (!released) released = padGetButtons(&pad) == 0;
+            if (down & HidNpadButton_Plus) break;
+            if (down & HidNpadButton_X) {
+                released = false;
+                operator_menu::diagnostics(screen,pad,read_input,profile ? &*profile : nullptr);
+            } else if (sockets_ready && (down & HidNpadButton_Y)) {
+                released = false;
                 sw::Profile imported;
                 if (profile_menu::load(screen, pad, imported, kProfilePath)) {
                     profile = std::move(imported);
@@ -158,11 +179,10 @@ int main(int, char**) {
                     break;
                 }
             }
-            screen.show(lines);
+            screen.show(recovery);
         }
         if (!profile || !sockets_ready) {
             if (sockets_ready) socketExit();
-            consoleExit(nullptr);
             return 0;
         }
     }
@@ -174,21 +194,23 @@ int main(int, char**) {
         bool loaded = profile_menu::load(screen, pad, *profile, kProfilePath);
         if (loaded) json = sw::json_parse(read_file(kProfilePath));
         return loaded;
+    }, [&]() -> std::optional<connections::Entry> {
+        if (!json) return {};
+        return operator_menu::open(screen,pad,read_input,*profile,*json,kProfilePath);
     });
     if (!endpoint) break;
-    auto video_config = sw::json_parse(read_file("sdmc:/switch/switchy-op/video.json"));
+    sw::recover_profile(operator_menu::video_path);
+    auto video_config = sw::json_parse(read_file(operator_menu::video_path));
     bool video_enabled = !video_config || video_config->bool_or("enabled", true);
     bool require_video = !video_config || video_config->bool_or("require_video", true);
     std::string video_url = video_config ? video_config->string_or("url", "") : "";
     if (video_url.empty()) video_url = "rtsp://" + endpoint->host + ":8554/robot";
     std::unique_ptr<sw::VideoReceiver> video;
-    std::unique_ptr<VideoScreen> video_screen;
     sw::VideoFrame video_frame;
-    if (video_enabled) {
-        video_screen = std::make_unique<VideoScreen>();
-        if (video_screen->ready()) video = std::make_unique<sw::VideoReceiver>(video_url);
-        else video_screen.reset();
-    }
+    screen.reset_video(video_config && video_config->bool_or("link_graphs",false));
+    if (video_enabled) video = std::make_unique<sw::VideoReceiver>(video_url);
+    const std::string controls = "Deadman: " + (profile->deadman.empty() ? std::string("NONE") : profile->deadman)
+        + "    /    L+R: connections    /    +: exit";
     notices.clear();
     std::map<std::uint32_t, std::string> action_names;
     sw::ClientConfig config;
@@ -211,7 +233,7 @@ int main(int, char**) {
     double next_attempt = 0;
     std::string status = "not connected";
     bool quit = false;
-    bool input_ready = false;
+    sw::ControlGate gate;
     bool session_recorded = false;
     sw::VideoDriveGuard video_guard;
 
@@ -220,14 +242,33 @@ int main(int, char**) {
         if (padGetButtons(&pad) & HidNpadButton_Plus) { quit = true; break; }
         const u64 manager_chord = HidNpadButton_L | HidNpadButton_R;
         if ((padGetButtons(&pad) & manager_chord) == manager_chord) break;
-        if (padGetButtons(&pad) == 0) input_ready = true;
+
         double now = now_seconds();
 
         if (!client.connected() && now >= next_attempt) {
             status = "connecting to " + config.host + ":" + std::to_string(config.port) + " ...";
-            if (!video_screen) screen.show({"switchy-op", "", status});
+            screen.show({"Connecting", "GATEWAY", {{endpoint->name, status}}, 0, {}, controls});
             std::string problem;
-            if (client.connect(problem)) {
+            gate.reset();
+            action_names.clear();
+            bindings = sw::Bindings(*profile);
+            bool cancelled = false;
+            double redraw = now + .15;
+            auto cancel_connect = [&] {
+                if (!appletMainLoop()) quit = true;
+                padUpdate(&pad);
+                auto held = padGetButtons(&pad);
+                if (held & HidNpadButton_Plus) quit = true;
+                cancelled = quit || (held & manager_chord) == manager_chord;
+                double t = now_seconds();
+                if (!cancelled && t >= redraw) {
+                    screen.show({"Connecting", fmt("GATEWAY   /   %.1f s", t - now),
+                                 {{endpoint->name, status}}, 0, {}, "L+R: cancel    /    +: exit"});
+                    redraw = t + .15;
+                }
+                return cancelled;
+            };
+            if (client.connect(problem, cancel_connect)) {
                 status = "connected";
                 if (!session_recorded && json) {
                     std::string save_error;
@@ -237,6 +278,7 @@ int main(int, char**) {
                     session_recorded = true;
                 }
             } else {
+                if (cancelled) break;
                 status = problem;
                 next_attempt = now_seconds() + kReconnectEveryS;
             }
@@ -250,7 +292,11 @@ int main(int, char**) {
         sw::Output displayed;
         if (!client.connected()) video_guard.update(video_enabled && require_video, false, false);
         if (client.connected()) {
-            sw::Output out = bindings.update(input_ready ? read_input(pad) : sw::InputState{}, now, client.state());
+            auto input = read_input(pad);
+            bool ready = gate.update(padIsConnected(&pad), input, *profile);
+            sw::Output out;
+            if (ready) out = bindings.update(input, now, client.state());
+            else bindings.update({}, now, client.state());
             bool blocked = video_guard.update(video_enabled && require_video, video_live, out.deadman);
             client.drive(blocked ? 0 : out.vx, blocked ? 0 : out.wz,
                          !blocked && out.deadman, blocked ? std::vector<std::string>{} : out.held);
@@ -262,55 +308,71 @@ int main(int, char**) {
                                        ? client.start_long(request.name, request.confirmed)
                                        : client.action(request.name, "set", request.value);
                 action_names[id] = request.name;
+                if (action_names.size() > 256) action_names.erase(action_names.begin());
             }
             client.update();
-            if (!client.connected()) status = "connection lost, retrying";
+            if (!client.connected()) {
+                status = "connection lost, retrying";
+                next_attempt = now + kReconnectEveryS;
+                displayed = {};
+            }
         }
 
         const sw::Json& state = client.state();
-        std::vector<std::string> lines = {
-            fmt("switchy-op   %s", client.connected() ? client.capabilities().string_or("name", "?").c_str() : "offline"),
-            status,
-            "",
-            fmt("speed %.2f m/s   heading %.0f   battery %.0f%%", state.number_or("speed", 0),
-                state.number_or("heading", 0), state.number_or("battery", 0) * 100),
-            fmt("light %s   horn %s   arm %s   e-stop %s", state.bool_or("light", false) ? "on" : "off",
-                state.bool_or("horn", false) ? "on" : "off", state.string_or("arm", "?").c_str(),
-                state.bool_or("estop", false) ? "ACTIVE" : "off"),
-            "",
-        };
-        for (const std::string& line : notices) lines.push_back(line);
-        lines.push_back("");
-        lines.push_back("Hold ZR to drive. L+R: connections. Plus exits.");
-        if (video_guard.blocked(video_enabled && require_video))
-            lines.push_back("DRIVE BLOCKED: live video required; release deadman to rearm.");
-        if (video_screen) {
+        auto rtt = client.rtt_ms(), gaps = client.udp_gaps();
+        screen.sample_link(now,rtt,client.udp_silent() ? std::nullopt : gaps);
+        std::string link = (rtt ? fmt("RTT %.0f ms", *rtt) : "RTT --") +
+            (gaps ? fmt("   /   UDP gaps %.0f", *gaps) : "   /   UDP gaps --");
+        std::string alert;
+        if (client.connected()) {
+            if (!padIsConnected(&pad)) alert = "Controller disconnected";
+            else if (!gate.ready() || client.needs_neutral()) alert = "Center sticks and release buttons";
+            else if (client.udp_silent()) alert = "Gateway receives no drive packets";
+        }
+        const auto& detail = alert.empty() ? status : alert;
+        if (video) {
             double since_frame = video_frame.received_at > 0 ? (now - video_frame.received_at) * 1000 : -1;
-            video_screen->draw(video_frame, fmt("switchy-op | %s | battery %.0f%%",
+            screen.draw(video_frame, fmt("switchy-op | %s | battery %.0f%%",
                 client.connected() ? "CONNECTED" : "OFFLINE", state.number_or("battery", 0) * 100),
                 {"CONTROL", fmt("Speed %.2f m/s | heading %.0f", state.number_or("speed", 0), state.number_or("heading", 0)),
                  fmt("Drive %+.0f%% | turn %+.0f%%", displayed.vx * 100, displayed.wz * 100),
                  fmt("Deadman: %s", displayed.deadman ? "ACTIVE" : "RELEASED / BLOCKED"),
                  fmt("Light %s | horn %s", state.bool_or("light", false) ? "ON" : "OFF", state.bool_or("horn", false) ? "ON" : "OFF"),
-                 "ZR: drive | L+R: menu | +: exit",
+                 controls,
                  notices.empty() ? "" : notices.back()},
                 {"VIDEO / LINK", fmt("Decoded: %.1f FPS", video_live ? video_frame.fps : 0),
                  fmt("Since decoded frame: %.0f ms", since_frame),
                  fmt("Frame interval: %.0f ms", video_frame.gap_ms),
                  fmt("Reconnects: %lu", video_frame.reconnects),
-                 "RTT / packet loss: unavailable", status},
-                state.bool_or("estop", false), video_guard.blocked(video_enabled && require_video));
-        } else screen.show(lines);
+                 link, detail},
+                state.bool_or("estop", false), video_guard.blocked(video_enabled && require_video), alert);
+        } else {
+            const bool online = client.connected();
+            auto metric = [&](const char* key, const char* format, double factor = 1.0) {
+                return online && state.find(key) ? fmt(format, state.number_or(key, 0) * factor) : "--";
+            };
+            auto indicator = [&](const char* key) {
+                return !online || !state.find(key) ? "--" : state.bool_or(key, false) ? "ON" : "OFF";
+            };
+            screen.start();
+            screen.telemetry(endpoint->name, online ? detail + "    /    " + link : status, online, state.bool_or("estop", false),
+                displayed.deadman && alert.empty(),
+                {{"SPEED", metric("speed", "%.2f m/s")}, {"HEADING", metric("heading", "%.0f")},
+                 {"BATTERY", metric("battery", "%.0f%%", 100)},
+                 {"LIGHT", indicator("light")}, {"HORN", indicator("horn")},
+                 {"ARM", online ? state.string_or("arm", "--") : "--"}},
+                {notices.begin(), notices.end()}, controls);
+            screen.hud_panel();
+            screen.finish();
+        }
     }
 
     if (client.connected()) {
-        client.drive(0, 0, false, {});
-        client.update();
+        client.stop_now();
     }
     client.close();
     if (quit) break;
     }
     socketExit();
-    consoleExit(nullptr);
     return 0;
 }

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <functional>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -31,7 +32,8 @@ bool set_nonblocking(Socket socket);
 bool would_block();
 
 // TCP connect waits at most 3 seconds per resolved IPv4 address (DNS is synchronous).
-Socket connect_tcp(const std::string& host, std::uint16_t port);
+using Cancel = std::function<bool()>;
+Socket connect_tcp(const std::string& host, std::uint16_t port, const Cancel& cancel = {});
 
 // A UDP socket "connected" to the peer, so plain send works.
 Socket connect_udp(const std::string& host, std::uint16_t port);

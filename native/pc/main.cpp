@@ -177,6 +177,8 @@ int main(int argc, char** argv) {
     std::printf("-- driving\n");
     rig.hold(1.0, pad({"zr"}, -1.0));
     check("drives forward while the dead-man is held", rig.speed() > 0.5 && rig.x() > 0.3);
+    check("gateway ping returns RTT and stream diagnostics",
+          rig.client().rtt_ms().has_value() && rig.client().udp_gaps().has_value());
     rig.hold(0.7, pad({}));
     check("stops when the dead-man is released", rig.speed() == 0.0);
 
@@ -233,7 +235,16 @@ int main(int argc, char** argv) {
           cancelled && rig.result(arm2)->status == "canceled");
     rig.client().set_stream_paused(false);
     rig.hold(0.6, pad({"zr"}, -1.0));
-    check("driving resumes after the link returns", rig.speed() > 0.5);
+    check("held input cannot restart drive after UDP loss",
+          rig.speed() == 0 && rig.client().needs_neutral());
+    rig.hold(0.3, pad({}));
+    rig.hold(0.7, pad({"zr"}, -1.0));
+    check("drive resumes after neutral", rig.speed() > 0.5 && !rig.client().needs_neutral());
+    rig.client().stop_now();
+    rig.client().set_stream_paused(true);
+    rig.hold(0.25, pad({}));
+    check("immediate stop arrives before watchdog timeout", rig.speed() == 0);
+    rig.client().set_stream_paused(false);
     rig.hold(0.3, pad({}));
 
     std::printf("%s: %d check(s) failed\n", failures ? "FAILED" : "OK", failures);
